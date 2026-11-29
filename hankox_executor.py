@@ -1783,13 +1783,19 @@ def reset_kill_switch():
     with _kill_switch_lock:
         for env_name, state in list(kill_switch_state.items()):
             cur_equity = state.get("equity") or state.get("baseline")
+            cur_balance = state.get("balance") or cur_equity
             if cur_equity:
                 set_start_of_day_baseline(env_name, cur_equity, now_ts)
+            if cur_balance:
+                set_utc_day_baseline(env_name, cur_balance, now_ts)
             set_kill_switch_flag(env_name, False)
             set_profit_alert_flag(env_name, False)
+            set_daily_profit_alert_flag(env_name, False)
             state["kill_switch_active"] = False
             state["profit_alert_sent"] = False
+            state["daily_profit_alert_sent"] = False
             state["baseline"] = cur_equity
+            state["utc_day_baseline"] = cur_balance
             state["last_updated"] = now_ts
             reset_envs.append(env_name)
 
@@ -2325,6 +2331,40 @@ def set_profit_alert_flag(env_name, state: bool):
     except Exception as e:
         print(f"[KillSwitch] Redis error setting profit alert flag: {e}")
 
+def get_daily_profit_alert_flag(env_name):
+    try:
+        return redis_client.get(f"daily_profit_alert_{env_name}") == "true"
+    except Exception as e:
+        print(f"[DailyProfitAlert] Redis error reading flag: {e}")
+        return False
+
+def set_daily_profit_alert_flag(env_name, state: bool):
+    try:
+        redis_client.set(f"daily_profit_alert_{env_name}", "true" if state else "false")
+    except Exception as e:
+        print(f"[DailyProfitAlert] Redis error setting flag: {e}")
+
+def get_utc_day_baseline(env_name):
+    try:
+        v = redis_client.get(f"utc_day_baseline_{env_name}")
+        return float(v) if v else None
+    except Exception:
+        return None
+
+def set_utc_day_baseline(env_name, value, ts):
+    try:
+        redis_client.set(f"utc_day_baseline_{env_name}", str(value))
+        redis_client.set(f"utc_day_ts_{env_name}", str(ts))
+    except Exception as e:
+        print(f"[DailyProfitAlert] Redis error setting UTC baseline: {e}")
+
+def get_utc_day_ts(env_name):
+    try:
+        v = redis_client.get(f"utc_day_ts_{env_name}")
+        return float(v) if v else 0.0
+    except Exception:
+        return 0.0
+
 def get_start_of_day_baseline(env_name):
     try:
         v = redis_client.get(f"start_of_day_baseline_{env_name}")
@@ -2374,6 +2414,86 @@ def _get_daily_rollover_ts():
         rollover_dt = rollover_today
     return rollover_dt.timestamp()
 
+def _get_utc_daily_rollover_ts(now_ts=None):
+    """Returns the Unix timestamp of the most recent 00:00 UTC daily rollover."""
+    from datetime import timezone
+    now_utc = (
+        datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        if now_ts is not None
+        else datetime.now(tz=timezone.utc)
+    )
+    return now_utc.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+def evaluate_daily_profit_alert(
+    env_name,
+    balance,
+    projected_balance,
+    now_ts,
+    daily_profit_alert_enabled=True,
+    daily_profit_alert_pct=0.011,
+    starting_balance=0.0,
+):
+    """
+    Evaluates the UTC-day profit target (default +1.1% combined realized + floating)
+    and updates Redis baseline/alert state so each threshold crossing fires once.
+    """
+    utc_rollover_ts = _get_utc_daily_rollover_ts(now_ts)
+    stored_utc_ts = get_utc_day_ts(env_name)
+
+    if stored_utc_ts < utc_rollover_ts:
+        # Anchor to realized balance so overnight open trades closed after 00:00 UTC count toward the new UTC day
+        utc_day_baseline = balance
+        set_utc_day_baseline(env_name, utc_day_baseline, now_ts)
+        set_daily_profit_alert_flag(env_name, False)
+        print(f"[{env_name}] [DailyProfitAlert] NEW UTC DAY BASELINE CAPTURED: {utc_day_baseline}")
+    else:
+        utc_day_baseline = get_utc_day_baseline(env_name)
+        if utc_day_baseline is None:
+            utc_day_baseline = balance
+            set_utc_day_baseline(env_name, utc_day_baseline, now_ts)
+            set_daily_profit_alert_flag(env_name, False)
+            print(f"[{env_name}] [DailyProfitAlert] COLD START UTC BASELINE CAPTURED: {utc_day_baseline}")
+
+    utc_day_realized_pnl = balance - utc_day_baseline
+    floating_pnl = projected_balance - balance
+    utc_day_total_pnl = projected_balance - utc_day_baseline
+    daily_profit_base = starting_balance if starting_balance > 0 else utc_day_baseline
+    daily_profit_target_dollars = daily_profit_base * daily_profit_alert_pct
+    daily_profit_pct = (utc_day_total_pnl / daily_profit_base) if daily_profit_base > 0 else 0.0
+    daily_profit_hit = (
+        daily_profit_alert_enabled
+        and daily_profit_base > 0
+        and utc_day_total_pnl >= daily_profit_target_dollars
+    )
+    daily_profit_already_sent = get_daily_profit_alert_flag(env_name)
+
+    should_notify = False
+    if daily_profit_hit and not daily_profit_already_sent:
+        set_daily_profit_alert_flag(env_name, True)
+        daily_profit_already_sent = True
+        should_notify = True
+    elif (
+        not daily_profit_hit
+        and daily_profit_already_sent
+        and utc_day_total_pnl < (daily_profit_target_dollars * 0.5)
+    ):
+        set_daily_profit_alert_flag(env_name, False)
+        daily_profit_already_sent = False
+
+    return {
+        "should_notify": should_notify,
+        "utc_rollover_ts": utc_rollover_ts,
+        "utc_day_baseline": utc_day_baseline,
+        "utc_day_realized_pnl": utc_day_realized_pnl,
+        "floating_pnl": floating_pnl,
+        "utc_day_total_pnl": utc_day_total_pnl,
+        "daily_profit_base": daily_profit_base,
+        "daily_profit_target_dollars": daily_profit_target_dollars,
+        "daily_profit_pct": daily_profit_pct,
+        "daily_profit_alert_pct": daily_profit_alert_pct,
+        "daily_profit_already_sent": daily_profit_already_sent,
+    }
+
 def flatten_account(config, token, acc_id, acc_num, api_url, env_name):
     print(f"[{env_name}] [KILL SWITCH] Flattening account...")
     retries = 3
@@ -2398,7 +2518,7 @@ def flatten_account(config, token, acc_id, acc_num, api_url, env_name):
     return True
 
 def equity_poller_daemon():
-    print("[KillSwitch] Daemon thread started (1% Daily Equity Loss Stop-Trading + +4% Floating Profit Alert + News Calendar Sync).")
+    print("[KillSwitch] Daemon thread started (1% Daily Equity Loss Stop-Trading + +1.1% Daily Profit Alert + +4% Floating Profit Alert + News Calendar Sync).")
     # Keep track of tokens per env
     tokens = {}
     last_refresh = {}
@@ -2427,7 +2547,10 @@ def equity_poller_daemon():
                     profit_alert_enabled = (
                         str(env_vars.get("ENABLE_PROFIT_ALERT", os.environ.get("ENABLE_PROFIT_ALERT", "true"))).lower() == "true"
                     )
-                    if not kill_switch_enabled and not profit_alert_enabled:
+                    daily_profit_alert_enabled = (
+                        str(env_vars.get("ENABLE_DAILY_PROFIT_ALERT", os.environ.get("ENABLE_DAILY_PROFIT_ALERT", "true"))).lower() == "true"
+                    )
+                    if not kill_switch_enabled and not profit_alert_enabled and not daily_profit_alert_enabled:
                         continue
 
                     # Default to 1% (0.01) daily losing equity stop-trading threshold
@@ -2446,6 +2569,16 @@ def equity_poller_daemon():
                         or env_vars.get("PROFIT_ALERT_PCT")
                         or os.environ.get("FLOATING_PROFIT_ALERT_PCT", "0.04")
                     )
+                    daily_profit_alert_pct_str = (
+                        env_vars.get("DAILY_PROFIT_ALERT_PCT")
+                        or os.environ.get("DAILY_PROFIT_ALERT_PCT", "0.011")
+                    )
+                    starting_balance_str = (
+                        env_vars.get("ATLAS_STARTING_BALANCE")
+                        or env_vars.get("STARTING_BALANCE")
+                        or os.environ.get("ATLAS_STARTING_BALANCE")
+                        or os.environ.get("STARTING_BALANCE", "0")
+                    )
                     try:
                         personal_pct = float(personal_pct_str)
                         firm_pct = float(firm_pct_str)
@@ -2456,6 +2589,14 @@ def equity_poller_daemon():
                         profit_alert_pct = float(profit_alert_pct_str)
                     except Exception:
                         profit_alert_pct = 0.04
+                    try:
+                        daily_profit_alert_pct = float(daily_profit_alert_pct_str)
+                    except Exception:
+                        daily_profit_alert_pct = 0.011
+                    try:
+                        starting_balance = float(starting_balance_str)
+                    except Exception:
+                        starting_balance = 0.0
                     
                     # Check if this account is currently in a Cloudflare 429 cooldown window
                     now_ts = time.time()
@@ -2595,6 +2736,42 @@ def equity_poller_daemon():
                         set_profit_alert_flag(env_name, False)
                         profit_already_sent = False
 
+                    # +1.1% Daily Profit Alert (00:00 UTC day reset, realized + open floating combined)
+                    daily_alert = evaluate_daily_profit_alert(
+                        env_name,
+                        balance,
+                        projectedBalance,
+                        now_ts,
+                        daily_profit_alert_enabled=daily_profit_alert_enabled,
+                        daily_profit_alert_pct=daily_profit_alert_pct,
+                        starting_balance=starting_balance,
+                    )
+                    if daily_alert["should_notify"]:
+                        base_url = os.environ.get("EXECUTOR_BASE_URL", "https://wise-steward.onrender.com").rstrip("/")
+                        secret = os.environ.get("WEBHOOK_SECRET", "")
+                        close_link = f"\n👉 Tap to Close All on {env_name}: {base_url}/close-all?token={secret}&account={env_name}" if secret else ""
+                        base_label = (
+                            f"starting balance ${daily_alert['daily_profit_base']:,.2f}"
+                            if starting_balance > 0
+                            else f"UTC day open ${daily_alert['utc_day_baseline']:,.2f}"
+                        )
+                        is_flat = abs(daily_alert["floating_pnl"]) < 0.01 and daily_alert["utc_day_realized_pnl"] >= daily_alert["daily_profit_target_dollars"]
+                        if is_flat:
+                            decision_line = "All profit is already realized — today's +1% Atlas qualifying day threshold is locked in."
+                        else:
+                            decision_line = f"Positions remain OPEN — closing now locks in a +1% Atlas qualifying day.{close_link}"
+                        print(
+                            f"[{env_name}] [DailyProfitAlert] +{daily_profit_alert_pct*100:.1f}% UTC Daily Profit Target Hit! "
+                            f"DailyPnL=+${daily_alert['utc_day_total_pnl']:,.2f}, Equity=${projectedBalance:,.2f}, Balance=${balance:,.2f}"
+                        )
+                        notify_telegram(
+                            f"🎯 +{daily_profit_alert_pct*100:.1f}% Daily Profit Alert for {env_name}!\n"
+                            f"Daily P&L (UTC): +${daily_alert['utc_day_total_pnl']:,.2f} (+{daily_alert['daily_profit_pct']*100:.2f}% of {base_label} | Target: +${daily_alert['daily_profit_target_dollars']:,.2f})\n"
+                            f"Realized Today: ${daily_alert['utc_day_realized_pnl']:+,.2f} | Open Floating: ${daily_alert['floating_pnl']:+,.2f}\n"
+                            f"Balance: ${balance:,.2f} | Live Equity: ${projectedBalance:,.2f}\n"
+                            f"{decision_line}"
+                        )
+
                     breached = False
                     reason = ""
                     
@@ -2621,6 +2798,14 @@ def equity_poller_daemon():
                             "profit_target_equity": round(profit_target_equity, 2),
                             "profit_alert_pct": profit_alert_pct,
                             "profit_alert_sent": profit_already_sent,
+                            "utc_day_baseline": round(daily_alert["utc_day_baseline"], 2),
+                            "utc_day_realized_pnl": round(daily_alert["utc_day_realized_pnl"], 2),
+                            "utc_day_total_pnl": round(daily_alert["utc_day_total_pnl"], 2),
+                            "utc_day_total_pct": round(daily_alert["daily_profit_pct"] * 100, 2),
+                            "daily_profit_alert_pct": daily_profit_alert_pct,
+                            "daily_profit_target_dollars": round(daily_alert["daily_profit_target_dollars"], 2),
+                            "daily_profit_alert_sent": daily_alert["daily_profit_already_sent"],
+                            "last_utc_rollover_ts": daily_alert["utc_rollover_ts"],
                             "daily_pnl": round(daily_pnl, 2),
                             "personal_floor": personal_floor,
                             "personal_loss_pct": personal_pct,
