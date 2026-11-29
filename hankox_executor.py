@@ -1427,6 +1427,10 @@ _last_news_alert_ts = 0.0
 FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
 
+def _is_all_currency_news_lockout_enabled():
+    return os.environ.get("NEWS_LOCKOUT_ALL_CURRENCIES", "true").strip().lower() == "true"
+
+
 def _get_relevant_currencies(symbol: str):
     sym = SYMBOL_MAP.get(symbol.upper(), symbol.upper())
     currencies = {"USD"}  # Default USD for US30, NAS100, SPX, XAUUSD, BTCUSD, etc.
@@ -1588,10 +1592,11 @@ def is_news_lockout_active(symbol: str = "US30", now_ts: float = None):
         return True, manual_reason
 
     # 2. Check automatic Red Folder calendar events
-    relevant_ccys = _get_relevant_currencies(symbol)
+    all_ccys = _is_all_currency_news_lockout_enabled()
+    relevant_ccys = None if all_ccys else _get_relevant_currencies(symbol)
     events = refresh_news_calendar(force=False)
     for ev in events:
-        if ev["country"] not in relevant_ccys:
+        if relevant_ccys is not None and ev["country"] not in relevant_ccys:
             continue
         ev_ts = ev["timestamp"]
         if (ev_ts - buffer_sec) <= now_ts <= (ev_ts + buffer_sec):
@@ -1749,10 +1754,11 @@ def view_guardrails():
     news_locked, news_reason = is_news_lockout_active(symbol)
     now_ts = time.time()
     events = refresh_news_calendar(force=False)
-    relevant_ccys = _get_relevant_currencies(symbol)
+    all_ccys = _is_all_currency_news_lockout_enabled()
+    relevant_ccys = None if all_ccys else _get_relevant_currencies(symbol)
     upcoming = [
         ev for ev in events
-        if ev["country"] in relevant_ccys and ev["timestamp"] >= (now_ts - 3600)
+        if (relevant_ccys is None or ev["country"] in relevant_ccys) and ev["timestamp"] >= (now_ts - 3600)
     ]
     upcoming.sort(key=lambda x: x["timestamp"])
 
@@ -1761,6 +1767,7 @@ def view_guardrails():
         "news_lockout": {
             "active": news_locked,
             "reason": news_reason,
+            "all_currencies": all_ccys,
             "buffer_minutes": float(os.environ.get("NEWS_BUFFER_MINUTES", "5")),
             "manual_windows": os.environ.get("NEWS_LOCKOUT_WINDOWS", ""),
             "upcoming_red_folder_events": upcoming[:15],
@@ -1817,6 +1824,20 @@ def manual_close_all():
         return jsonify({"error": "Unauthorized"}), 401
 
     target_env = request.args.get("account") or request.args.get("env")
+    force_close = request.args.get("force", "false").strip().lower() == "true"
+    if not force_close:
+        news_locked, news_reason = is_news_lockout_active("US30")
+        if news_locked:
+            base_url = os.environ.get("EXECUTOR_BASE_URL", "https://wise-steward.onrender.com").rstrip("/")
+            acct_param = f"&account={target_env}" if target_env else ""
+            force_url = f"{base_url}/close-all?token={expected_token}{acct_param}&force=true"
+            notify_telegram(
+                f"⚠️ Blocked /close-all during active News Window to protect your Atlas profit!\n"
+                f"{news_reason}\n"
+                f"Wait until the ±5m window clears, or force-close anyway: {force_url}"
+            )
+            return jsonify({"status": "blocked_by_news", "reason": news_reason, "force_url": force_url}), 409
+
     configs = get_tradelocker_configs_only(get_active_configs(verbose=False))
     if target_env:
         configs = [c for c in configs if c["name"] == target_env or c["name"].lstrip(".") == target_env.lstrip(".")]
@@ -2573,11 +2594,12 @@ def equity_poller_daemon():
                         env_vars.get("DAILY_PROFIT_ALERT_PCT")
                         or os.environ.get("DAILY_PROFIT_ALERT_PCT", "0.011")
                     )
+                    default_starting_balance = "25000" if "atlas" in env_name.lower() else "0"
                     starting_balance_str = (
                         env_vars.get("ATLAS_STARTING_BALANCE")
                         or env_vars.get("STARTING_BALANCE")
                         or os.environ.get("ATLAS_STARTING_BALANCE")
-                        or os.environ.get("STARTING_BALANCE", "0")
+                        or os.environ.get("STARTING_BALANCE", default_starting_balance)
                     )
                     try:
                         personal_pct = float(personal_pct_str)
@@ -2756,10 +2778,16 @@ def equity_poller_daemon():
                             else f"UTC day open ${daily_alert['utc_day_baseline']:,.2f}"
                         )
                         is_flat = abs(daily_alert["floating_pnl"]) < 0.01 and daily_alert["utc_day_realized_pnl"] >= daily_alert["daily_profit_target_dollars"]
+                        news_locked_now, news_reason_now = is_news_lockout_active("US30", now_ts=now_ts)
+                        news_warning = (
+                            f"\n⚠️ NEWS WINDOW ACTIVE ({news_reason_now}) — wait until the ±5m window clears before tapping Close All so Atlas doesn't strip profit!"
+                            if not is_flat and news_locked_now
+                            else ""
+                        )
                         if is_flat:
                             decision_line = "All profit is already realized — today's +1% Atlas qualifying day threshold is locked in."
                         else:
-                            decision_line = f"Positions remain OPEN — closing now locks in a +1% Atlas qualifying day.{close_link}"
+                            decision_line = f"Positions remain OPEN — closing now locks in a +1% Atlas qualifying day.{news_warning}{close_link}"
                         print(
                             f"[{env_name}] [DailyProfitAlert] +{daily_profit_alert_pct*100:.1f}% UTC Daily Profit Target Hit! "
                             f"DailyPnL=+${daily_alert['utc_day_total_pnl']:,.2f}, Equity=${projectedBalance:,.2f}, Balance=${balance:,.2f}"
@@ -2882,14 +2910,16 @@ def check_startup_health():
     # Warm Red Folder News Lockout calendar on boot
     try:
         high_events = refresh_news_calendar(force=True)
-        usd_events = [e for e in high_events if e["country"] == "USD"]
-        print(f"--- Red Folder News Lockout Ready ({len(usd_events)} USD High-Impact events this week, ±5m buffer) ---")
+        all_ccys = _is_all_currency_news_lockout_enabled()
+        scope_label = "all-currency" if all_ccys else "USD"
+        scoped_events = high_events if all_ccys else [e for e in high_events if e["country"] == "USD"]
+        print(f"--- Red Folder News Lockout Ready ({len(scoped_events)} {scope_label} High-Impact events this week, ±5m buffer) ---")
     except Exception as e:
         print(f"[NewsLockout] Startup calendar warm warning: {e}")
 
     # Send heartbeat alert on successful boot to verify master process context
     active_names = ", ".join([c.get("name", "Unknown") for c in configs])
-    msg = f"✅ Wise Steward booted successfully with {len(configs)} active account(s): {active_names} (1% Daily Stop + +4% Floating Profit Alert + ±5m Red Folder News Lockout ACTIVE)"
+    msg = f"✅ Wise Steward booted successfully with {len(configs)} active account(s): {active_names} (1% Daily Stop + +1.1% UTC Daily Profit Alert + +4% Floating Profit Alert + ±5m All-Currency Red Folder News Lockout ACTIVE)"
     print(msg)
     from notifications import notify_telegram
     notify_telegram(msg)
