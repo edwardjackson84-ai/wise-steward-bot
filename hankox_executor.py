@@ -1626,41 +1626,94 @@ def is_sabbath_mode_active():
     if now.weekday() == 6 and now.hour < 17: return True
     return False
 
-def is_daily_rollover_break(symbol):
+def is_daily_rollover_break(symbol, now_ny=None):
     """
     Returns True if the instrument is currently inside the daily CME / broker
     settlement break (16:59 to 18:00 America/New_York, Mon-Thu).
     """
     if _get_asset_class(symbol) not in ("index", "gold"):
         return False
-    try:
-        from zoneinfo import ZoneInfo
-        ny_tz = ZoneInfo("America/New_York")
-    except Exception:
-        from datetime import timezone, timedelta
-        ny_tz = timezone(timedelta(hours=-5))
-    now_ny = datetime.now(tz=ny_tz)
+    if now_ny is None:
+        try:
+            from zoneinfo import ZoneInfo
+            ny_tz = ZoneInfo("America/New_York")
+        except Exception:
+            from datetime import timezone, timedelta
+            ny_tz = timezone(timedelta(hours=-5))
+        now_ny = datetime.now(tz=ny_tz)
     # Daily settlement break occurs Mon-Thu from 4:59 PM ET to 6:00 PM ET
     if now_ny.weekday() in (0, 1, 2, 3):
         if (now_ny.hour == 16 and now_ny.minute == 59) or now_ny.hour == 17:
             return True
     return False
 
-def is_session_active(symbol):
-    if is_daily_rollover_break(symbol):
-        print(f"[Session] {symbol} is in daily CME rollover break (5:00 PM - 6:00 PM ET) — skipping entry.")
+def _get_allowed_trading_days(sym):
+    default_days = "Tue,Wed,Thu,Fri" if sym == "US30" else "Mon,Tue,Wed,Thu,Fri"
+    days_str = os.environ.get(f"ALLOWED_TRADING_DAYS_{sym}")
+    if days_str is None:
+        days_str = os.environ.get("ALLOWED_TRADING_DAYS", default_days)
+    return days_str
+
+def _get_allowed_sessions(sym, raw_symbol):
+    default_sessions = "London-NY" if sym == "US30" else "Asian,London,New York"
+    sessions_str = os.environ.get(f"SESSIONS_{sym}")
+    if sessions_str is None and raw_symbol != sym:
+        sessions_str = os.environ.get(f"SESSIONS_{raw_symbol}")
+    if sessions_str is None:
+        sessions_str = default_sessions
+    return sessions_str
+
+def is_session_active(symbol, now_utc=None):
+    from datetime import timezone, timedelta
+    raw_symbol = symbol.upper()
+    sym = SYMBOL_MAP.get(raw_symbol, raw_symbol)
+
+    if now_utc is None:
+        now_utc = datetime.now(tz=timezone.utc)
+    elif now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+    try:
+        from zoneinfo import ZoneInfo
+        ny_tz = ZoneInfo("America/New_York")
+    except Exception:
+        ny_tz = timezone(timedelta(hours=-5))
+    now_ny = now_utc.astimezone(ny_tz)
+
+    if is_daily_rollover_break(sym, now_ny=now_ny):
+        print(f"[Session] {sym} is in daily CME rollover break (5:00 PM - 6:00 PM ET) — skipping entry.")
         return False
-    allowed_sessions_str = os.environ.get(f"SESSIONS_{symbol}", "Asian,London,New York")
-    if not allowed_sessions_str.strip(): return True
-    allowed_sessions = [s.strip() for s in allowed_sessions_str.split(",")]
-    now_utc = datetime.utcnow()
+
+    day_map = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+    allowed_days_str = _get_allowed_trading_days(sym)
+    if allowed_days_str.strip():
+        allowed_days = set()
+        for part in allowed_days_str.split(","):
+            key = part.strip().lower()[:3]
+            if key in day_map:
+                allowed_days.add(day_map[key])
+        if allowed_days and now_ny.weekday() not in allowed_days:
+            print(f"[Session] {sym} blocked on {now_ny.strftime('%a')} ET (allowed days: {allowed_days_str}).")
+            return False
+
+    allowed_sessions_str = _get_allowed_sessions(sym, raw_symbol)
+    if not allowed_sessions_str.strip():
+        return True
+    allowed_sessions = [s.strip().lower() for s in allowed_sessions_str.split(",") if s.strip()]
     hour = now_utc.hour
-    is_asian    = (22 <= hour or hour < 8)
-    is_london   = (7 <= hour < 16)
-    is_new_york = (13 <= hour < 22)
-    if "Asian"    in allowed_sessions and is_asian:    return True
-    if "London"   in allowed_sessions and is_london:   return True
-    if "New York" in allowed_sessions and is_new_york: return True
+    is_asian     = (22 <= hour or hour < 8)
+    is_london    = (7 <= hour < 16)
+    is_new_york  = (13 <= hour < 22)
+    is_london_ny = (13 <= hour < 16)
+    if "asian" in allowed_sessions and is_asian:
+        return True
+    if "london" in allowed_sessions and is_london:
+        return True
+    if "new york" in allowed_sessions and is_new_york:
+        return True
+    if any(s in allowed_sessions for s in ("london-ny", "london-ny overlap", "overlap")) and is_london_ny:
+        return True
+    print(f"[Session] {sym} outside allowed session(s) [{allowed_sessions_str}] at {now_utc.strftime('%H:%M')} UTC.")
     return False
 
 def generate_trade_id(signal, symbol, timeframe=""):
@@ -1762,8 +1815,15 @@ def view_guardrails():
     ]
     upcoming.sort(key=lambda x: x["timestamp"])
 
+    sym_norm = SYMBOL_MAP.get(symbol, symbol)
     return jsonify({
         "symbol": symbol,
+        "session_schedule": {
+            "symbol": sym_norm,
+            "allowed_days": _get_allowed_trading_days(sym_norm),
+            "allowed_sessions": _get_allowed_sessions(sym_norm, symbol),
+            "active_now": is_session_active(symbol),
+        },
         "news_lockout": {
             "active": news_locked,
             "reason": news_reason,

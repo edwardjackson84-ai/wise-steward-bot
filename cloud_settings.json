@@ -16,7 +16,7 @@
         "LOT_SIZE_USDCNH": "0.0",
         "LOT_SIZE_BRENT": "0.0",
         "LOT_SIZE_WTI": "0.0",
-        "SESSIONS_US30": "Asian,London,New York",
+        "SESSIONS_US30": "London-NY",
         "SESSIONS_NAS100": "Asian,London,New York",
         "SESSIONS_SPX": "Asian,London,New York",
         "SESSIONS_EURUSD": "Asian,London,New York",
