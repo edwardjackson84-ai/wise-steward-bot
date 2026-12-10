@@ -5,7 +5,9 @@ import time
 import math
 import asyncio
 import threading
-from datetime import datetime
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import requests
 import websockets
 from flask import Flask, request, jsonify
@@ -1420,11 +1422,71 @@ def close_by_symbol_side_fifo(active_configs, symbol, action):
 _news_cache = {
     "events": [],
     "last_fetched": 0.0,
+    "last_utc_date": "",
+}
+_ff_news_cache = {
+    "events": [],
+    "last_fetched": 0.0,
+}
+_myfxbook_news_cache = {
+    "events": [],
+    "last_fetched": 0.0,
+    "last_utc_date": "",
 }
 _news_cache_lock = threading.Lock()
 _last_news_alert_ts = 0.0
 
 FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+MYFXBOOK_CALENDAR_URL = "https://www.myfxbook.com/rss/forex-economic-calendar-events"
+FF_CACHE_TTL_SECONDS = 14400
+MYFXBOOK_CACHE_TTL_SECONDS = 3600
+NEWS_ERROR_BACKOFF_SECONDS = 900
+
+_MYFXBOOK_COUNTRY_TO_CURRENCY = {
+    "united-states": "USD",
+    "united-kingdom": "GBP",
+    "japan": "JPY",
+    "switzerland": "CHF",
+    "canada": "CAD",
+    "australia": "AUD",
+    "new-zealand": "NZD",
+    "china": "CNY",
+    "hong-kong": "HKD",
+    "sweden": "SEK",
+    "norway": "NOK",
+    "denmark": "DKK",
+    "mexico": "MXN",
+    "south-africa": "ZAR",
+    "singapore": "SGD",
+    "south-korea": "KRW",
+    "india": "INR",
+    "brazil": "BRL",
+    "turkey": "TRY",
+    "poland": "PLN",
+    "czech-republic": "CZK",
+    "hungary": "HUF",
+    "euro-area": "EUR",
+    "germany": "EUR",
+    "france": "EUR",
+    "italy": "EUR",
+    "spain": "EUR",
+    "netherlands": "EUR",
+    "belgium": "EUR",
+    "austria": "EUR",
+    "ireland": "EUR",
+    "portugal": "EUR",
+    "finland": "EUR",
+    "greece": "EUR",
+    "slovakia": "EUR",
+    "slovenia": "EUR",
+    "estonia": "EUR",
+    "latvia": "EUR",
+    "lithuania": "EUR",
+    "cyprus": "EUR",
+    "malta": "EUR",
+    "croatia": "EUR",
+    "luxembourg": "EUR",
+}
 
 
 def _is_all_currency_news_lockout_enabled():
@@ -1440,15 +1502,101 @@ def _get_relevant_currencies(symbol: str):
     return currencies
 
 
-def refresh_news_calendar(force: bool = False):
-    """
-    Fetches this week's economic calendar from ForexFactory's JSON feed and caches
-    all High-Impact (Red Folder) events. Refreshes every 4 hours.
-    """
-    now_ts = time.time()
+def _myfxbook_country_code(link: str, title: str) -> str:
+    """Maps a Myfxbook event link/title to its ISO currency code."""
+    slug = ""
+    if "/forex-economic-calendar/" in link:
+        slug = link.split("/forex-economic-calendar/", 1)[1].split("/", 1)[0].strip().lower()
+    if slug in _MYFXBOOK_COUNTRY_TO_CURRENCY:
+        return _MYFXBOOK_COUNTRY_TO_CURRENCY[slug]
+
+    title_lower = title.strip().lower()
+    for country_slug, ccy in _MYFXBOOK_COUNTRY_TO_CURRENCY.items():
+        if title_lower.startswith(country_slug.replace("-", " ")):
+            return ccy
+
+    return slug.upper() if slug else "ALL"
+
+
+def _parse_myfxbook_rss(xml_text: str) -> list:
+    """Parses Myfxbook economic calendar RSS XML and returns High-Impact events."""
+    root = ET.fromstring(xml_text)
+    high_events = []
+    for item in root.findall(".//item"):
+        desc = (item.findtext("description") or "").lower()
+        if "sprite-high-impact" not in desc:
+            continue
+        pub_str = (item.findtext("pubDate") or "").strip()
+        if not pub_str:
+            continue
+        try:
+            dt = parsedate_to_datetime(pub_str)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            dt_utc = dt.astimezone(timezone.utc)
+        except Exception:
+            continue
+
+        title = (item.findtext("title") or "Red Folder News").strip()
+        link = (item.findtext("link") or "").strip()
+        high_events.append({
+            "title": title,
+            "country": _myfxbook_country_code(link, title),
+            "timestamp": dt_utc.timestamp(),
+            "date_iso": dt_utc.isoformat(),
+            "source": "myfxbook",
+        })
+    return high_events
+
+
+def _fetch_myfxbook_events(now_ts: float, now_utc_date: str, force: bool = False) -> list:
+    """Fetches and caches today's High-Impact events from Myfxbook RSS."""
     with _news_cache_lock:
-        if not force and _news_cache["events"] and (now_ts - _news_cache["last_fetched"]) < 14400:
-            return list(_news_cache["events"])
+        if (
+            not force
+            and _myfxbook_news_cache["last_fetched"] > 0
+            and _myfxbook_news_cache["last_utc_date"] == now_utc_date
+            and (now_ts - _myfxbook_news_cache["last_fetched"]) < MYFXBOOK_CACHE_TTL_SECONDS
+        ):
+            return list(_myfxbook_news_cache["events"])
+
+    try:
+        resp = requests.get(
+            MYFXBOOK_CALENDAR_URL,
+            headers={"User-Agent": "WiseStewardBot/1.0"},
+            timeout=10,
+        )
+        if resp.ok:
+            high_events = _parse_myfxbook_rss(resp.text)
+            with _news_cache_lock:
+                _myfxbook_news_cache["events"] = high_events
+                _myfxbook_news_cache["last_fetched"] = now_ts
+                _myfxbook_news_cache["last_utc_date"] = now_utc_date
+            print(f"[NewsLockout] Cached {len(high_events)} Red Folder (High-Impact) events from Myfxbook.")
+            return high_events
+        with _news_cache_lock:
+            _myfxbook_news_cache["last_fetched"] = now_ts - MYFXBOOK_CACHE_TTL_SECONDS + NEWS_ERROR_BACKOFF_SECONDS
+            _myfxbook_news_cache["last_utc_date"] = now_utc_date
+        print(f"[NewsLockout] Myfxbook fetch returned status {resp.status_code} (backing off 15m, using cached events)")
+    except Exception as e:
+        with _news_cache_lock:
+            _myfxbook_news_cache["last_fetched"] = now_ts - MYFXBOOK_CACHE_TTL_SECONDS + NEWS_ERROR_BACKOFF_SECONDS
+            _myfxbook_news_cache["last_utc_date"] = now_utc_date
+        print(f"[NewsLockout] Myfxbook fetch/parse error (backing off 15m, using cached events): {e}")
+
+    with _news_cache_lock:
+        return list(_myfxbook_news_cache["events"])
+
+
+def _fetch_forexfactory_events(now_ts: float, force: bool = False) -> list:
+    """Fetches and caches this week's High-Impact events from ForexFactory JSON."""
+    with _news_cache_lock:
+        if (
+            not force
+            and _ff_news_cache["last_fetched"] > 0
+            and (now_ts - _ff_news_cache["last_fetched"]) < FF_CACHE_TTL_SECONDS
+        ):
+            return list(_ff_news_cache["events"])
 
     try:
         resp = requests.get(
@@ -1472,27 +1620,67 @@ def refresh_news_calendar(force: bool = False):
                         "country": str(ev.get("country", "USD")).upper().strip(),
                         "timestamp": dt.timestamp(),
                         "date_iso": date_str,
+                        "source": "forexfactory",
                     })
                 except Exception:
                     continue
             with _news_cache_lock:
-                _news_cache["events"] = high_events
-                _news_cache["last_fetched"] = now_ts
-            print(f"[NewsLockout] Cached {len(high_events)} Red Folder (High-Impact) events for this week.")
+                _ff_news_cache["events"] = high_events
+                _ff_news_cache["last_fetched"] = now_ts
+            print(f"[NewsLockout] Cached {len(high_events)} Red Folder (High-Impact) events from ForexFactory.")
             return high_events
-        else:
-            # On 429 or upstream error, back off for 15 minutes while preserving cached events
-            with _news_cache_lock:
-                if _news_cache["events"]:
-                    _news_cache["last_fetched"] = now_ts - 14400 + 900
-            print(f"[NewsLockout] Calendar fetch returned status {resp.status_code} (backing off 15m, using cached events)")
+        with _news_cache_lock:
+            _ff_news_cache["last_fetched"] = now_ts - FF_CACHE_TTL_SECONDS + NEWS_ERROR_BACKOFF_SECONDS
+        print(f"[NewsLockout] ForexFactory fetch returned status {resp.status_code} (backing off 15m, using cached events)")
     except Exception as e:
         with _news_cache_lock:
-            if _news_cache["events"]:
-                _news_cache["last_fetched"] = now_ts - 14400 + 900
-        print(f"[NewsLockout] Calendar fetch error (backing off 15m, using cached events): {e}")
+            _ff_news_cache["last_fetched"] = now_ts - FF_CACHE_TTL_SECONDS + NEWS_ERROR_BACKOFF_SECONDS
+        print(f"[NewsLockout] ForexFactory fetch error (backing off 15m, using cached events): {e}")
 
     with _news_cache_lock:
+        return list(_ff_news_cache["events"])
+
+
+def _merge_news_events(myfxbook_events: list, ff_events: list) -> list:
+    """Merges Myfxbook and ForexFactory events, prioritizing Myfxbook and deduplicating."""
+    merged = []
+    seen = set()
+    for ev in list(myfxbook_events) + list(ff_events):
+        key = (int(ev["timestamp"]), ev["country"], ev["title"].strip().lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(ev)
+    merged.sort(key=lambda ev: (ev["timestamp"], 0 if ev.get("source") == "myfxbook" else 1))
+    return merged
+
+
+def refresh_news_calendar(force: bool = False):
+    """
+    Fetches High-Impact (Red Folder) events from both Myfxbook RSS (1h TTL + UTC-day
+    rollover) and ForexFactory JSON (4h TTL), merging them into _news_cache.
+    """
+    now_ts = time.time()
+    now_utc_date = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
+    with _news_cache_lock:
+        cached_date = _news_cache.get("last_utc_date", "")
+        same_utc_day = (not cached_date) or (cached_date == now_utc_date)
+        if (
+            not force
+            and _news_cache["events"]
+            and same_utc_day
+            and (now_ts - _news_cache["last_fetched"]) < MYFXBOOK_CACHE_TTL_SECONDS
+        ):
+            return list(_news_cache["events"])
+
+    myfxbook_events = _fetch_myfxbook_events(now_ts, now_utc_date, force=force)
+    ff_events = _fetch_forexfactory_events(now_ts, force=force)
+    merged = _merge_news_events(myfxbook_events, ff_events)
+
+    with _news_cache_lock:
+        _news_cache["events"] = merged
+        _news_cache["last_fetched"] = now_ts
+        _news_cache["last_utc_date"] = now_utc_date
         return list(_news_cache["events"])
 
 
@@ -1827,6 +2015,7 @@ def view_guardrails():
         "news_lockout": {
             "active": news_locked,
             "reason": news_reason,
+            "sources": ["myfxbook", "forexfactory"],
             "all_currencies": all_ccys,
             "buffer_minutes": float(os.environ.get("NEWS_BUFFER_MINUTES", "5")),
             "manual_windows": os.environ.get("NEWS_LOCKOUT_WINDOWS", ""),
@@ -2973,7 +3162,7 @@ def check_startup_health():
         all_ccys = _is_all_currency_news_lockout_enabled()
         scope_label = "all-currency" if all_ccys else "USD"
         scoped_events = high_events if all_ccys else [e for e in high_events if e["country"] == "USD"]
-        print(f"--- Red Folder News Lockout Ready ({len(scoped_events)} {scope_label} High-Impact events this week, ±5m buffer) ---")
+        print(f"--- Red Folder News Lockout Ready ({len(scoped_events)} {scope_label} High-Impact events from Myfxbook + ForexFactory, ±5m buffer) ---")
     except Exception as e:
         print(f"[NewsLockout] Startup calendar warm warning: {e}")
 
