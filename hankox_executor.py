@@ -66,6 +66,8 @@ SYMBOL_ALIASES = {
 # In-memory registry of resolved instruments per broker account.
 # Format: { env_name: { canonical_symbol: instrument_record } }
 _INSTRUMENT_REGISTRY = {}
+_INSTRUMENT_REGISTRY_LOCK = threading.Lock()
+_DEFERRED_REGISTRY_ACCOUNTS = set()
 
 # ======================================================================
 # ASSET CLASS CLASSIFICATION
@@ -471,6 +473,8 @@ def _summarize_http_error(resp):
         return f"HTTP {resp.status_code} Cloudflare Rate Limit (Error 1015 - temporary IP cooldown)"
     if text.lower().startswith("<!doctype html") or "<html" in text.lower():
         return f"HTTP {resp.status_code} HTML Error Page from Cloudflare/Server"
+    if not text:
+        return f"HTTP {resp.status_code} Empty response body"
     return f"HTTP {resp.status_code}: {text[:180]}"
 
 def invalidate_tradelocker_auth_cache(env_name):
@@ -507,7 +511,7 @@ def authenticate_tradelocker(config, force_refresh=False):
         token = None
         for attempt in range(4):
             try:
-                resp = requests.post(auth_url, json=payload, headers={"Content-Type": "application/json"}, timeout=15)
+                resp = requests.post(auth_url, json=payload, headers={"Content-Type": "application/json"}, timeout=(5, 15))
                 if resp.status_code == 429:
                     _TL_RATE_LIMIT_UNTIL[env_name] = time.time() + 120
                     print(f"[{env_name}] Auth hit {_summarize_http_error(resp)} — backing off...", flush=True)
@@ -520,16 +524,37 @@ def authenticate_tradelocker(config, force_refresh=False):
                         time.sleep(2 * (attempt + 1))
                         continue
                 if resp.ok:
-                    token = resp.json().get("accessToken")
+                    if not (resp.text or "").strip():
+                        last_err = f"Empty auth response body ({_summarize_http_error(resp)})"
+                        print(f"[{env_name}] Auth token request retry {attempt + 1}/4 after error: {last_err}", flush=True)
+                        if attempt < 3:
+                            time.sleep(1.5 * (attempt + 1))
+                            continue
+                        break
+                    try:
+                        resp_json = resp.json()
+                    except ValueError as je:
+                        last_err = f"Non-JSON auth response ({_summarize_http_error(resp)}): {je}"
+                        print(f"[{env_name}] Auth token request retry {attempt + 1}/4 after error: {last_err}", flush=True)
+                        if attempt < 3:
+                            time.sleep(1.5 * (attempt + 1))
+                            continue
+                        break
+                    token = resp_json.get("accessToken") if isinstance(resp_json, dict) else None
                     if token:
                         break
-                    last_err = "Empty accessToken in auth response"
+                    last_err = f"Empty accessToken in auth response ({_summarize_http_error(resp)})"
+                    print(f"[{env_name}] Auth token request retry {attempt + 1}/4 after error: {last_err}", flush=True)
+                    if attempt < 3:
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
                 else:
                     break
             except Exception as e:
                 last_err = e
                 print(f"[{env_name}] Auth token request retry {attempt + 1}/4 after error: {e}", flush=True)
-                time.sleep(1.5 * (attempt + 1))
+                if attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
         if resp is None or (resp.ok and not token):
             raise Exception(f"TradeLocker Auth network/JSON error after retries: {last_err}")
 
@@ -555,9 +580,10 @@ def authenticate_tradelocker(config, force_refresh=False):
         print(f"[{env_name}] FETCHING ALL ACCOUNTS TO DISCOVER INDEX...", flush=True)
         r2 = None
         last_err = None
+        all_accounts_data = None
         for attempt in range(4):
             try:
-                r2 = requests.get(f"{config['api_url']}/auth/jwt/all-accounts", headers={"Authorization": f"Bearer {token}"}, timeout=15)
+                r2 = requests.get(f"{config['api_url']}/auth/jwt/all-accounts", headers={"Authorization": f"Bearer {token}"}, timeout=(5, 15))
                 if r2.status_code == 429:
                     _TL_RATE_LIMIT_UNTIL[env_name] = time.time() + 120
                     if attempt < 3:
@@ -568,18 +594,37 @@ def authenticate_tradelocker(config, force_refresh=False):
                     if attempt < 3:
                         time.sleep(2 * (attempt + 1))
                         continue
-                break
+                if r2.ok:
+                    if not (r2.text or "").strip():
+                        last_err = f"Empty all-accounts response body ({_summarize_http_error(r2)})"
+                        print(f"[{env_name}] all-accounts request retry {attempt + 1}/4 after error: {last_err}", flush=True)
+                        if attempt < 3:
+                            time.sleep(1.5 * (attempt + 1))
+                            continue
+                        break
+                    try:
+                        all_accounts_data = r2.json()
+                        break
+                    except ValueError as je:
+                        last_err = f"Non-JSON all-accounts response ({_summarize_http_error(r2)}): {je}"
+                        print(f"[{env_name}] all-accounts request retry {attempt + 1}/4 after error: {last_err}", flush=True)
+                        if attempt < 3:
+                            time.sleep(1.5 * (attempt + 1))
+                            continue
+                        break
+                else:
+                    break
             except Exception as e:
                 last_err = e
                 print(f"[{env_name}] all-accounts request retry {attempt + 1}/4 after error: {e}", flush=True)
-                time.sleep(1.5 * (attempt + 1))
-        if r2 is None:
+                if attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
+        if r2 is None or (r2.ok and all_accounts_data is None):
             raise Exception(f"Failed to fetch all-accounts for {env_name} after retries: {last_err}")
 
         if not r2.ok:
             raise Exception(f"Failed to fetch all-accounts for {env_name}: {_summarize_http_error(r2)}")
 
-        all_accounts_data = r2.json()
         accounts_list = all_accounts_data.get("accounts", []) if isinstance(all_accounts_data, dict) else all_accounts_data
 
         raw_acct_id = str(config.get("account_id", "") or config.get("acc_num", ""))
@@ -662,11 +707,14 @@ def fetch_instrument_registry(config):
     }
     
     inst_url = f"{api_url}/trade/accounts/{acc_id}/instruments"
-    resp = requests.get(inst_url, headers=headers, timeout=20)
+    resp = requests.get(inst_url, headers=headers, timeout=(5, 20))
     if not resp.ok:
-        raise RuntimeError(f"Failed to fetch instruments for {env_name}: {resp.text}")
+        raise RuntimeError(f"Failed to fetch instruments for {env_name}: {_summarize_http_error(resp)}")
     
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise RuntimeError(f"Non-JSON instruments response for {env_name} ({_summarize_http_error(resp)}): {e}")
     raw_list = data.get("d", {}).get("instruments", []) if isinstance(data, dict) else []
     if not raw_list and isinstance(data, list):
         raw_list = data
@@ -710,7 +758,9 @@ def fetch_instrument_registry(config):
         
         indexed_count += 1
         
-    _INSTRUMENT_REGISTRY[env_name] = registry
+    with _INSTRUMENT_REGISTRY_LOCK:
+        _INSTRUMENT_REGISTRY[env_name] = registry
+        _DEFERRED_REGISTRY_ACCOUNTS.discard(env_name)
     print(f"[{env_name}] Successfully indexed {indexed_count} instruments into registry.")
 
 # ======================================================================
@@ -2566,11 +2616,14 @@ def init_redis():
         return MemoryRedis()
     try:
         import redis
-        client = redis.from_url(redis_url, decode_responses=True)
+        client = redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=5, socket_timeout=5)
         client.ping()
         return client
     except Exception as e:
-        print(f"WARNING: Could not connect to Redis at {redis_url}: {e}. Falling back to in-memory store.")
+        from urllib.parse import urlparse
+        parsed = urlparse(redis_url)
+        redacted = f"{parsed.scheme}://{parsed.hostname or 'unknown'}:{parsed.port or ''}".rstrip(":")
+        print(f"WARNING: Could not connect to Redis ({redacted}): {e}. Falling back to in-memory store.")
         return MemoryRedis()
 
 redis_client = init_redis()
@@ -2787,11 +2840,19 @@ def flatten_account(config, token, acc_id, acc_num, api_url, env_name):
         return False
     return True
 
+def _compute_auth_backoff_seconds(consecutive_failures, base_seconds=60, max_seconds=600):
+    """Exponential backoff for consecutive TradeLocker auth failures: 60s, 120s, 240s, 480s, capped at 600s."""
+    if consecutive_failures <= 0:
+        return 0
+    return min(max_seconds, base_seconds * (2 ** (consecutive_failures - 1)))
+
 def equity_poller_daemon():
     print("[KillSwitch] Daemon thread started (1% Daily Equity Loss Stop-Trading + +1.1% Daily Profit Alert + +4% Floating Profit Alert + News Calendar Sync).")
     # Keep track of tokens per env
     tokens = {}
     last_refresh = {}
+    auth_failures = {}
+    auth_backoff_until = {}
 
     # Warm the Red Folder news calendar cache on daemon start
     try:
@@ -2869,9 +2930,12 @@ def equity_poller_daemon():
                     except Exception:
                         starting_balance = 0.0
                     
-                    # Check if this account is currently in a Cloudflare 429 cooldown window
+                    # Check if this account is currently in a Cloudflare 429 or auth backoff cooldown window
                     now_ts = time.time()
-                    cooldown_until = _TL_RATE_LIMIT_UNTIL.get(env_name, 0)
+                    cooldown_until = max(
+                        _TL_RATE_LIMIT_UNTIL.get(env_name, 0),
+                        auth_backoff_until.get(env_name, 0),
+                    )
                     if now_ts < cooldown_until:
                         with _kill_switch_lock:
                             if env_name in kill_switch_state:
@@ -2884,8 +2948,27 @@ def equity_poller_daemon():
                             token, acc_id, acc_num = authenticate_tradelocker(config)
                             tokens[env_name] = (token, acc_id, acc_num, config["api_url"])
                             last_refresh[env_name] = now_ts
+                            prev_failures = auth_failures.get(env_name, 0)
+                            if prev_failures > 0:
+                                print(f"[{env_name}] [KillSwitch] Auth recovered after {prev_failures} consecutive failure(s).", flush=True)
+                            auth_failures[env_name] = 0
+                            auth_backoff_until.pop(env_name, None)
+                            with _INSTRUMENT_REGISTRY_LOCK:
+                                needs_registry = not _INSTRUMENT_REGISTRY.get(env_name)
+                                was_deferred = env_name in _DEFERRED_REGISTRY_ACCOUNTS
+                            if needs_registry:
+                                try:
+                                    fetch_instrument_registry(config)
+                                    if was_deferred or prev_failures > 0:
+                                        notify_telegram(f"✅ {env_name} TradeLocker connection recovered — instrument registry loaded.")
+                                except Exception as reg_err:
+                                    print(f"[{env_name}] [KillSwitch] Background instrument registry retry warning: {reg_err}", flush=True)
                         except Exception as e:
-                            print(f"[{env_name}] [KillSwitch] Auth warning: {e}")
+                            failures = auth_failures.get(env_name, 0) + 1
+                            auth_failures[env_name] = failures
+                            backoff_s = _compute_auth_backoff_seconds(failures)
+                            auth_backoff_until[env_name] = now_ts + backoff_s
+                            print(f"[{env_name}] [KillSwitch] Auth warning (failure #{failures}, backing off {backoff_s}s): {e}", flush=True)
                             with _kill_switch_lock:
                                 if env_name in kill_switch_state:
                                     kill_switch_state[env_name]["last_updated"] = now_ts
@@ -3146,15 +3229,20 @@ def check_startup_health():
     # --- Instrument Registry Bootstrapping ---
     print("--- Initializing Dynamic Instrument Registry ---")
     tl_configs = get_tradelocker_configs_only(configs)
+    deferred_accounts = []
     for cfg in tl_configs:
+        env_name = cfg.get("name", "Unknown")
         try:
             fetch_instrument_registry(cfg)
         except Exception as e:
-            msg = f"CRITICAL BOOT FAILURE: Could not fetch instruments for {cfg.get('name')}. Error: {str(e)}"
-            print(msg)
-            from notifications import notify_telegram
-            notify_telegram(f"❌ {msg}")
-            sys.exit(4) # Hard fail as requested
+            with _INSTRUMENT_REGISTRY_LOCK:
+                _DEFERRED_REGISTRY_ACCOUNTS.add(env_name)
+            deferred_accounts.append(env_name)
+            print(
+                f"WARNING: Startup instrument registry fetch deferred for {env_name} "
+                f"(TradeLocker may be in maintenance/unreachable; will auto-retry in background). Error: {e}",
+                flush=True,
+            )
         
     # Warm Red Folder News Lockout calendar on boot
     try:
@@ -3168,7 +3256,13 @@ def check_startup_health():
 
     # Send heartbeat alert on successful boot to verify master process context
     active_names = ", ".join([c.get("name", "Unknown") for c in configs])
-    msg = f"✅ Wise Steward booted successfully with {len(configs)} active account(s): {active_names} (1% Daily Stop + +1.1% UTC Daily Profit Alert + +4% Floating Profit Alert + ±5m All-Currency Red Folder News Lockout ACTIVE)"
+    if deferred_accounts:
+        msg = (
+            f"⚠️ Wise Steward booted in degraded mode with {len(configs)} active account(s): {active_names} "
+            f"— instrument registry deferred for {', '.join(deferred_accounts)} (will auto-load when TradeLocker recovers)"
+        )
+    else:
+        msg = f"✅ Wise Steward booted successfully with {len(configs)} active account(s): {active_names} (1% Daily Stop + +1.1% UTC Daily Profit Alert + +4% Floating Profit Alert + ±5m All-Currency Red Folder News Lockout ACTIVE)"
     print(msg)
     from notifications import notify_telegram
     notify_telegram(msg)

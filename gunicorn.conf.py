@@ -1,5 +1,10 @@
 import sys
 
+workers = 1
+worker_class = "gthread"
+threads = 4
+timeout = 60
+
 def when_ready(server):
     """
     Hook called just after the server is started.
